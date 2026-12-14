@@ -105,10 +105,40 @@ export default function App() {
       const start = originPoint || placePoint(origin);
       const end = destinationPoint || placePoint(destination);
       const stopsById = new Map(data.stops.map(stop => [stop.id, stop]));
+      const exactJourneys = !busOnlyJourneys.length && origin.underlying_stop_ids.length && destination.underlying_stop_ids.length
+        ? planJourneys(data, origin, destination, walkingTransferCandidates) : [];
+      const transferKey = (transfer: {fromStopId:string;toStopId:string}) => `${transfer.fromStopId}>${transfer.toStopId}`;
+      const exactTransfers = exactJourneys.flatMap(journey => journey.walkingTransfers?.length === 1 ? journey.walkingTransfers : []);
+      const firstTransfer = exactTransfers.sort((a, b) => a.distanceMeters - b.distanceMeters)[0];
+      const walkBetweenStops = async (
+        transfer: {fromStopId:string;toStopId:string;distanceMeters:number},
+        signal = walkingDeadline,
+        routeWalk: (from: MapPoint, to: MapPoint, signal: AbortSignal) => Promise<WalkingRoute> = fetchWalkingRoute,
+      ) => {
+        const from = stopsById.get(transfer.fromStopId);
+        const to = stopsById.get(transfer.toStopId);
+        if (!from || !to || from.latitude === null || from.longitude === null || to.latitude === null || to.longitude === null) return null;
+        try {
+          const route = await routeWalk([from.latitude, from.longitude], [to.latitude, to.longitude], signal);
+          return route.distanceMeters <= 1000 ? { ...transfer, route } : null;
+        } catch { return null; }
+      };
+      // Check the transfer between the selected stations before exploring alternate stops.
+      const firstVerified = firstTransfer
+        ? await walkBetweenStops(firstTransfer, AbortSignal.any([walkingDeadline, AbortSignal.timeout(3500)]))
+          ?? await walkBetweenStops(firstTransfer, AbortSignal.any([walkingDeadline, AbortSignal.timeout(5000)]), fetchFallbackWalkingRoute)
+        : null;
+      if (planningRequest.current !== request) return;
+      const earlyJourneys = firstVerified ? exactJourneys.flatMap(journey => {
+        const transfers = journey.walkingTransfers ?? [];
+        if (transfers.length !== 1 || transferKey(transfers[0]) !== transferKey(firstVerified)) return [];
+        return [{ ...journey, walkingTransfers: [{ ...transfers[0], route: firstVerified.route }] }];
+      }) : [];
+      if (earlyJourneys.length) setJourneys(earlyJourneys);
       const routableStopIds = new Set(data.patterns.filter(pattern => data.routes.some(route => route.id === pattern.route_id && isPublicRoute(route))).flatMap(pattern => pattern.stop_ids));
       const accessCandidates = async (place:SearchPlace, point:MapPoint|null, isDestination = false) => {
         const exact = place.underlying_stop_ids.filter(id => routableStopIds.has(id) && stopsById.has(id)).map(stopId => ({ stopId, walk:undefined as WalkingRoute|undefined, straight:0 }));
-        if (!point) return exact;
+        if (!point || earlyJourneys.length) return exact;
         const hintedStopIds=new Set(data.places.filter(candidate=>candidate.route_ids.some(routeId=>place.route_ids.includes(routeId))).flatMap(candidate=>candidate.underlying_stop_ids));
         const near = data.stops.filter(stop => routableStopIds.has(stop.id) && stop.latitude !== null && stop.longitude !== null && !place.underlying_stop_ids.includes(stop.id))
           .map(stop => ({ stop, straight:distanceMeters(point,[stop.latitude!,stop.longitude!]), hinted:hintedStopIds.has(stop.id) })).filter(item => item.straight <= 4500).sort((a,b) => Number(b.hinted)-Number(a.hinted) || a.straight-b.straight).slice(0,12);
@@ -130,10 +160,8 @@ export default function App() {
       if (walkResult.status === 'fulfilled') setWalkOnlyRoute(walkResult.value);
       const walkingUnavailable = walkingDeadline.aborted || (walkResult.status === 'rejected' &&
         !startCandidates.some(candidate => candidate.walk) && !endCandidates.some(candidate => candidate.walk));
-      if (walkingUnavailable && busOnlyJourneys.length) {
-        setWalkingError(busOnlyJourneys.length
-          ? 'Bus results are available. Walking directions are temporarily unavailable.'
-          : 'No bus-only route was found. Walking directions are unavailable, so routes with walking transfers could not be checked.');
+      if (walkingUnavailable && (busOnlyJourneys.length || earlyJourneys.length)) {
+        setWalkingError('Bus results are available. Other walking directions are temporarily unavailable.');
         return;
       }
       const startByStop=new Map(startCandidates.map(candidate=>[candidate.stopId,candidate]));
@@ -146,23 +174,18 @@ export default function App() {
         const key=`${transfer.fromStopId}>${transfer.toStopId}`;
         if(!transferPairs.has(key))transferPairs.set(key,transfer);
       }
-      const transferResults=walkingUnavailable ? [] : await Promise.all([...transferPairs.values()].sort((a,b)=>a.distanceMeters-b.distanceMeters).slice(0,16).map(async transfer=>{
-        const fromStop=stopsById.get(transfer.fromStopId),toStop=stopsById.get(transfer.toStopId);
-        if(!fromStop||!toStop||fromStop.latitude===null||fromStop.longitude===null||toStop.latitude===null||toStop.longitude===null)return null;
-        try{const route=await fetchWalkingRoute([fromStop.latitude,fromStop.longitude],[toStop.latitude,toStop.longitude],walkingDeadline);return route.distanceMeters<=1000?{...transfer,route}:null;}catch{return null;}
-      }));
+      const transferResults = walkingUnavailable ? [] : await Promise.all([...transferPairs.values()]
+        .filter(transfer => !firstVerified || transferKey(transfer) !== transferKey(firstVerified))
+        .sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, 16).map(transfer => walkBetweenStops(transfer)));
+      if (firstVerified) transferResults.push(firstVerified);
       if (planningRequest.current !== request) return;
-      if (!busOnlyJourneys.length && !transferResults.some(Boolean)) {
+      if (!firstTransfer && !busOnlyJourneys.length && !transferResults.some(Boolean)) {
         const singleTransferOptions = candidateJourneys.filter(journey => journey.walkingTransfers?.length === 1);
         const transfer = pickJourneyOptions(singleTransferOptions)[0]?.journey.walkingTransfers?.[0];
-        const from = transfer && stopsById.get(transfer.fromStopId);
-        const to = transfer && stopsById.get(transfer.toStopId);
-        if (transfer && from && to && from.latitude !== null && from.longitude !== null && to.latitude !== null && to.longitude !== null) {
-          try {
-            const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5000)]);
-            const route = await fetchFallbackWalkingRoute([from.latitude, from.longitude], [to.latitude, to.longitude], signal);
-            if (route.distanceMeters <= 1000) transferResults.push({ ...transfer, route });
-          } catch { /* Show the unavailable state when neither provider confirms a path. */ }
+        if (transfer) {
+          const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5000)]);
+          const verified = await walkBetweenStops(transfer, signal, fetchFallbackWalkingRoute);
+          if (verified) transferResults.push(verified);
         }
       }
       if (planningRequest.current !== request) return;
@@ -177,7 +200,7 @@ export default function App() {
         return {...journey,originName:origin.display_name,destinationName:destination.display_name,walkingStart:startByStop.get(fromId)?.walk,walkingEnd:endByStop.get(toId)?.walk};
       });
       if (walkResult.status === 'rejected' || walkingDeadline.aborted) setWalkingError('Some walking directions were unavailable.');
-      const results = found.length ? found : busOnlyJourneys;
+      const results = found.length ? found : earlyJourneys.length ? earlyJourneys : busOnlyJourneys;
       if (!results.length && (walkingUnavailable || transferPairs.size > 0 && !verifiedTransfers.length)) {
         setWalkingError('Walking transfers could not be verified. Check this trip in your maps app.');
       }
