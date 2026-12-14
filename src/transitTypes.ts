@@ -1,0 +1,13 @@
+export type Fare = {type:string;currency?:string;flat?:number;min?:number;max?:number;slabs?:{up_to_km:number|null;fare:number}[]};
+export type ServiceStatus = 'operational'|'unverified'|'planned'|'suspended'|'historical';
+export type DataConfidence = 'high'|'medium'|'low';
+export type Route = {id:string;code:string;name:string;name_ur?:string|null;origin:string|null;destination:string|null;operator:string|null;network:string|null;mode:string|null;color?:string|null;status:ServiceStatus;confidence:DataConfidence;public_catalogue:boolean;parent_route_id:string|null;length_km:number|null;women_only:boolean;fare?:Fare};
+export type Pattern = {id:string;route_id:string;direction:string|null;stop_ids:string[]};
+export type Stop = {id:string;name:string;latitude:number|null;longitude:number|null};
+export type SearchPlace = {id:string;display_name:string;aliases:string[];latitude:number|null;longitude:number|null;underlying_stop_ids:string[];route_ids:string[];category:string|null};
+export type Shape = {id:string;route_id:string;encoded_polyline:string};
+export type Schedule = {route_id:string;headway_min:number|null;hours:{start:string|null;end:string|null}|null;stop_times:(string|null)[]|null;departures:{from:string|null;times:string[]}[]|null};
+export type Data = {city:{id:string;name:string;name_ur:string|null};attribution:string;places:SearchPlace[];stops:Stop[];routes:Route[];patterns:Pattern[];shapes:Shape[];schedules:Schedule[]};
+import type { WalkingRoute } from './walkingDirections';
+export type WalkingTransfer = {afterLeg:number;fromStopId:string;toStopId:string;distanceMeters:number;route?:WalkingRoute};
+export type Journey = {legs:{route:Route;pattern:Pattern & {stops:Stop[]};from:number;to:number}[];fare:number|null;signature:string;originName:string;destinationName:string;walkingStart?:WalkingRoute;walkingEnd?:WalkingRoute;walkingTransfers?:WalkingTransfer[]};
