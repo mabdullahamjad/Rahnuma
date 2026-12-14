@@ -89,6 +89,10 @@ h3{font-size:var(--type-title);line-height:1.35}
 
 .recent-journeys{margin-top:20px}.recent-journeys-title{margin:0 0 4px;font-size:var(--type-label);font-weight:600;letter-spacing:0}.quick-list>button.recent-journey-row{min-height:66px;gap:14px;padding:10px 4px;border-bottom:1px solid var(--border-subtle)}.recent-journey-bus{flex:none;color:var(--accent-link)}.recent-journey-copy{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:2px}.recent-journey-copy strong{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary);font-size:var(--type-label);font-weight:500}.recent-journey-copy small{color:var(--text-muted);font-size:var(--type-body);font-weight:400}.recent-journey-fare{flex:none;color:var(--text-primary);font-size:var(--type-label);font-weight:500;white-space:nowrap}.quick-list>button.recent-journey-row:hover{background:var(--bg-subtle)}
 @media(min-width:721px){.app-shell{height:100vh;height:100svh}}
+@media (min-width: 721px) {
+  .app-shell.assistant-shell { height: auto; }
+  .assistant-shell > .assistant-page { flex: 1 0 auto; }
+}
 html,body{max-width:100%;overflow-x:clip}
 button{white-space:nowrap}
 .journey-option,.route-card,.quick-list>button{white-space:normal}

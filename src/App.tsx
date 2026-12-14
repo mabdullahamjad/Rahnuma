@@ -74,7 +74,10 @@ export default function App() {
       planningRequest.current = null;
     };
   }, [origin, destination]);
-  useEffect(() => { chatEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, asking]);
+  useEffect(() => {
+    const messageList = chatEnd.current?.parentElement;
+    if (messageList) messageList.scrollTop = messageList.scrollHeight;
+  }, [messages, asking]);
 
   const go = (next: Page) => { setRoute(null); setStation(null); setPage(next); };
   const openRoute = (next:Route) => { setPage('Routes'); setStation(null); setRoute(next); };
@@ -241,7 +244,9 @@ export default function App() {
     finally { setAsking(false); }
   };
 
-  return <div className={`app-shell${page==='Routes'&&!route&&!station?' routes-shell':''}`}>
+  const shellClass = page === 'Assistant' ? ' assistant-shell'
+    : page === 'Routes' && !route && !station ? ' routes-shell' : '';
+  return <div className={`app-shell${shellClass}`}>
     <AppHeader page={page} onNavigate={go} theme={theme} onTheme={() => setTheme(value => value === 'light' ? 'dark' : 'light')}/>
     {dataState === 'error' && <p className="data-notice" role="alert">Transit data could not be loaded.</p>}
     {dataState === 'loading' && <p className="data-notice" role="status">Loading route data…</p>}
