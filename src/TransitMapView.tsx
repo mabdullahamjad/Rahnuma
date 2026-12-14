@@ -23,6 +23,37 @@ function decodePolyline(value: string): Point[] {
   return points;
 }
 
+function clipJourneyShape(shape: Point[], stops: Point[]) {
+  if (stops.length < 2 || shape.length < 2) return null;
+  const midpointLatitude = (stops[0][0] + stops[stops.length - 1][0]) / 2;
+  const longitudeScale = Math.cos(midpointLatitude * Math.PI / 180);
+  const matches = stops.map(([lat, lng]) => {
+    let nearest = { at: 0, point: shape[0], error: Infinity };
+    for (let index = 0; index < shape.length - 1; index++) {
+      const [aLat, aLng] = shape[index];
+      const [bLat, bLng] = shape[index + 1];
+      const dy = bLat - aLat;
+      const dx = (bLng - aLng) * longitudeScale;
+      const lengthSquared = dy * dy + dx * dx;
+      if (!lengthSquared) continue;
+      const fraction = Math.max(0, Math.min(1, ((lat - aLat) * dy + (lng - aLng) * longitudeScale * dx) / lengthSquared));
+      const point: Point = [aLat + fraction * dy, aLng + fraction * (bLng - aLng)];
+      const error = 111_195 * Math.hypot(lat - point[0], (lng - point[1]) * longitudeScale);
+      if (error < nearest.error) nearest = { at: index + fraction, point, error };
+    }
+    return nearest;
+  });
+  const first = matches[0];
+  const last = matches[matches.length - 1];
+  const forward = first.at < last.at;
+  if (first.at === last.at || matches.some((match, index) => match.error > 200 ||
+    (index > 0 && (forward ? match.at < matches[index - 1].at : match.at > matches[index - 1].at)))) return null;
+  const start = forward ? first : last;
+  const end = forward ? last : first;
+  const points = [start.point, ...shape.slice(Math.floor(start.at) + 1, Math.ceil(end.at)), end.point];
+  return { points: forward ? points : points.reverse(), error: matches.reduce((total, match) => total + match.error, 0) };
+}
+
 export default function TransitMapView({ data, selectedRouteId, selectedJourney, origin, destination, selectedStopIds = [], originPoint, destinationPoint, walkOnly = false, walkOnlyRoute, pickMode = null, onMapPick, onMapPickMode }: {
   data: Data;
   selectedRouteId?: string | null;
@@ -43,6 +74,16 @@ export default function TransitMapView({ data, selectedRouteId, selectedJourney,
   const publicStopIds = useMemo(() => new Set(data.patterns.filter(pattern => publicRouteIds.has(pattern.route_id)).flatMap(pattern => pattern.stop_ids)), [data.patterns, publicRouteIds]);
   const stops = useMemo(() => data.stops.filter(stop => publicStopIds.has(stop.id) && stop.latitude !== null && stop.longitude !== null), [data.stops, publicStopIds]);
   const lines = useMemo(() => data.shapes.filter(shape => publicRouteIds.has(shape.route_id)).map(shape => ({ shape, route: routeById.get(shape.route_id), points: decodePolyline(shape.encoded_polyline) })).filter(item => item.points.length > 1), [data.shapes, publicRouteIds, routeById]);
+  const journeyLines = useMemo(() => selectedJourney?.legs.map(leg => {
+    const riddenStops = leg.pattern.stops.slice(leg.from, leg.to + 1);
+    const stopPoints = riddenStops.filter(hasCoordinates).map(stop => [stop.latitude!, stop.longitude!] as Point);
+    const hasEndpoints = hasCoordinates(riddenStops[0]) && hasCoordinates(riddenStops[riddenStops.length - 1]);
+    const match = hasEndpoints ? lines.filter(line => line.shape.route_id === leg.route.id)
+      .map(line => clipJourneyShape(line.points, stopPoints))
+      .filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null)
+      .sort((a, b) => a.error - b.error)[0] : null;
+    return { route: leg.route, points: match?.points ?? stopPoints, approximate: !match };
+  }).filter(line => line.points.length > 1) ?? [], [selectedJourney, lines]);
   const activeRouteIds = useMemo(() => new Set(selectedJourney?.legs.map(leg => leg.route.id) || (selectedRouteId ? [selectedRouteId] : [])), [selectedJourney, selectedRouteId]);
   const activeStopIds = useMemo(() => new Set(selectedJourney?.legs.flatMap(leg => leg.pattern.stop_ids.slice(leg.from, leg.to + 1)) || (selectedRouteId ? data.patterns.filter(pattern => pattern.route_id === selectedRouteId).flatMap(pattern => pattern.stop_ids) : [])), [selectedJourney, selectedRouteId, data.patterns]);
   const activeColorsByStop = useMemo(() => {
@@ -55,15 +96,17 @@ export default function TransitMapView({ data, selectedRouteId, selectedJourney,
   const destinationIds = useMemo(() => new Set(destination?.underlying_stop_ids || []), [destination]);
   const selectedOriginPoint = originPoint || placePoint(origin);
   const selectedDestinationPoint = destinationPoint || placePoint(destination);
-  const transferIds = useMemo(() => new Set(selectedJourney?.legs.slice(1).map(leg => leg.pattern.stop_ids[leg.from]).filter((id): id is string => Boolean(id)) || []), [selectedJourney]);
+  const transferIds = useMemo(() => new Set(selectedJourney?.legs.slice(1).flatMap((leg, index) => {
+    const previous = selectedJourney.legs[index];
+    return [previous.pattern.stop_ids[previous.to], leg.pattern.stop_ids[leg.from]];
+  }) ?? []), [selectedJourney]);
   const focusedIds = useMemo(() => new Set([...originIds, ...destinationIds, ...transferIds, ...selectedStopIds]), [originIds, destinationIds, transferIds, selectedStopIds]);
   const focusPoints = useMemo(() => {
     if (selectedJourney) {
-      const routeIds = new Set(selectedJourney.legs.map(leg => leg.route.id));
-      const shapePoints = data.shapes.filter(shape => routeIds.has(shape.route_id)).flatMap(shape => decodePolyline(shape.encoded_polyline));
-      const routePoints = shapePoints.length > 1 ? shapePoints : selectedJourney.legs.flatMap(leg => leg.pattern.stops.slice(leg.from, leg.to + 1)).filter(hasCoordinates).map(stop => [stop.latitude!, stop.longitude!] as Point);
+      const routePoints = journeyLines.flatMap(line => line.points);
+      const riddenStops = stops.filter(stop => activeStopIds.has(stop.id)).map(stop => [stop.latitude!, stop.longitude!] as Point);
       const walkPoints = [...(selectedJourney.walkingStart?.geometry || []), ...(selectedJourney.walkingTransfers||[]).flatMap(transfer=>transfer.route?.geometry||[]), ...(selectedJourney.walkingEnd?.geometry || [])];
-      return [...(selectedOriginPoint ? [selectedOriginPoint] : []), ...routePoints, ...walkPoints, ...(selectedDestinationPoint ? [selectedDestinationPoint] : [])];
+      return [...(selectedOriginPoint ? [selectedOriginPoint] : []), ...routePoints, ...riddenStops, ...walkPoints, ...(selectedDestinationPoint ? [selectedDestinationPoint] : [])];
     }
     if (walkOnly && walkOnlyRoute?.geometry.length) return walkOnlyRoute.geometry;
     if (selectedRouteId) {
@@ -73,7 +116,7 @@ export default function TransitMapView({ data, selectedRouteId, selectedJourney,
     }
     const selectedStops = stops.filter(stop => focusedIds.has(stop.id)).map(stop => [stop.latitude!, stop.longitude!] as Point);
     return [...(selectedOriginPoint ? [selectedOriginPoint] : []), ...selectedStops, ...(selectedDestinationPoint ? [selectedDestinationPoint] : [])];
-  }, [selectedJourney, selectedRouteId, data.shapes, stops, activeStopIds, focusedIds, selectedOriginPoint, selectedDestinationPoint, walkOnly, walkOnlyRoute]);
+  }, [selectedJourney, journeyLines, selectedRouteId, data.shapes, stops, activeStopIds, focusedIds, selectedOriginPoint, selectedDestinationPoint, walkOnly, walkOnlyRoute]);
   const walkConnectors = useMemo(() => {
     if (!selectedJourney || walkOnly) return [];
     const connectors: Point[][] = [];
@@ -88,24 +131,24 @@ export default function TransitMapView({ data, selectedRouteId, selectedJourney,
       <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"/>
       <MapClickPicker mode={pickMode} onPick={onMapPick}/>
       <MapControls points={focusPoints} fallbackPoints={stops.map(stop => [stop.latitude!, stop.longitude!] as Point)} fitLabel={walkOnly ? 'Fit walk' : selectedJourney ? 'Fit journey' : selectedRouteId ? 'Fit route' : selectedStopIds.length ? 'Fit stop' : 'Fit network'} pickMode={pickMode} onPickMode={onMapPickMode}/>
-      {lines.map(({ shape, route, points }) => {
+      {!selectedJourney && !walkOnly && lines.map(({ shape, route, points }) => {
         const highlighted = activeRouteIds.size > 0 && activeRouteIds.has(shape.route_id);
         return <Polyline key={shape.id} positions={points} pathOptions={{ color: route ? routeColor(route) : 'var(--map-stop)', weight: highlighted ? 5 : activeRouteIds.size ? 2 : 3, opacity: highlighted ? .96 : activeRouteIds.size ? .1 : .42, lineCap: 'round', lineJoin: 'round' }}/>;
       })}
-      {selectedJourney?.legs.filter(leg => !data.shapes.some(shape => shape.route_id === leg.route.id)).map(leg => {
-        const points=leg.pattern.stops.slice(leg.from,leg.to+1).filter(hasCoordinates).map(stop=>[stop.latitude!,stop.longitude!] as Point);
-        return points.length>1?<Polyline key={`stop-path-${leg.pattern.id}-${leg.from}-${leg.to}`} positions={points} pathOptions={{color:routeColor(leg.route),weight:5,opacity:.95,dashArray:'7 6',lineCap:'round',lineJoin:'round'}}/>:null;
-      })}
+      {journeyLines.map(({route, points, approximate}, index) => (
+        <Polyline key={`${selectedJourney?.signature}-${index}`} positions={points} pathOptions={{ color:routeColor(route), weight:5, opacity:.95, dashArray:approximate ? '7 6' : undefined, lineCap:'round', lineJoin:'round' }}/>
+      ))}
       {walkOnly && walkOnlyRoute?.geometry.length && <Polyline positions={walkOnlyRoute.geometry} pathOptions={{ color:'var(--map-origin)', weight:4, opacity:.95, dashArray:'5 7', lineCap:'round', lineJoin:'round' }}/>}
       {walkConnectors.map((points,index)=><Polyline key={`walk-${index}`} positions={points} pathOptions={{ color:'var(--map-walk)', weight:3, opacity:.9, dashArray:'4 7', lineCap:'round' }}/>) }
       {selectedOriginPoint && <CircleMarker center={selectedOriginPoint} radius={8} pathOptions={{ color:'var(--map-marker-outline)', weight:2.5, fillColor:'var(--map-origin)', fillOpacity:1 }}><Popup>Start point</Popup></CircleMarker>}
       {selectedDestinationPoint && <CircleMarker center={selectedDestinationPoint} radius={8} pathOptions={{ color:'var(--map-marker-outline)', weight:2.5, fillColor:'var(--map-destination)', fillOpacity:1 }}><Popup>Destination</Popup></CircleMarker>}
-      <StopMarkers stops={stops} activeStopIds={activeStopIds} activeColorsByStop={activeColorsByStop} focusedIds={focusedIds} originIds={originIds} destinationIds={destinationIds} transferIds={transferIds} selectedStopIds={selectedStopIds}/>
+      {!walkOnly && <StopMarkers stops={selectedJourney ? stops.filter(stop => activeStopIds.has(stop.id)) : stops} activeStopIds={activeStopIds} activeColorsByStop={activeColorsByStop} focusedIds={focusedIds} originIds={originIds} destinationIds={destinationIds} transferIds={transferIds} selectedStopIds={selectedStopIds}/>}
     </MapContainer>
     <details className="map-legend"><summary>Legend</summary><div>
       <span><i className="legend-origin"/>Start</span><span><i className="legend-destination"/>Destination</span><span><i className="legend-transfer"/>Transfer</span>
       {(walkOnly||walkConnectors.length>0)&&<span><i className="legend-walk"/>Pedestrian route</span>}
-      {[...activeRouteIds].map(id => { const route = routeById.get(id); return route && <span key={id}><i className="legend-route" style={{ background: routeColor(route) }}/>{route.name}</span>; })}
+      {[...activeRouteIds].map(id => { const route = routeById.get(id); return route && <span key={id}><i className="legend-route" style={{ background: routeColor(route) }}/>{selectedJourney ? route.code : route.name}</span>; })}
+      {journeyLines.some(line => line.approximate) && <span className="legend-hint">Dashed bus lines connect stops approximately.</span>}
       {!activeRouteIds.size && <span className="legend-hint">Bus routes follow their network colors. Select a route to focus it.</span>}
     </div></details>
     {pickMode && <div className="map-pick-hint" role="status">Tap the map to set your {pickMode === 'origin' ? 'start' : 'destination'} point</div>}
