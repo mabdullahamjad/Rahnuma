@@ -1,9 +1,74 @@
 import { readFile } from 'node:fs/promises';
 import { isPublicRoute } from '../src/routeColors.mjs';
+import { planJourneys } from '../src/places.js';
 
 const DATA_URL = new URL('../public/data/transit.json', import.meta.url);
 const MAX_MESSAGE_LENGTH = 1200;
 const MAX_CONTEXT_LENGTH = 6500;
+
+function matchTrip(text) {
+  const cleaned = text.trim().replace(/[?.!]+$/, '');
+  const destinationFirst = cleaned.match(/^(?:.*?\b(?:go|get|travel|commute)\s+to\s+)(.+?)\s+from\s+(.+)$/i);
+  if (destinationFirst) return { origin: destinationFirst[2], destination: destinationFirst[1] };
+  const originFirst = cleaned.match(/^.*?\bfrom\s+(.+?)\s+(?:to|→)\s+(.+)$/i)
+    ?? (/^(?:i|please|tell|show|explain|what|how|which|does|can|is)\b/i.test(cleaned)
+      ? null : cleaned.match(/^(.+?)\s+(?:to|→)\s+(.+)$/i));
+  if (originFirst) return { origin: originFirst[1], destination: originFirst[2] };
+  return null;
+}
+
+function normalizeStop(text) {
+  return text.toLowerCase().replace(/,\s*(?:islamabad|rawalpindi)\s*$/i, '')
+    .replace(/\bsixth\b/g, '6th').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function matchingPlaces(transit, name) {
+  const key = normalizeStop(name);
+  if (!key) return [];
+  return transit.places.filter(place =>
+    [place.display_name, place.display_name.split(' — ')[0], ...place.aliases]
+      .some(label => normalizeStop(label) === key));
+}
+
+function verifiedTransitAnswer(transit, question, previousQuestions) {
+  const lower = question.toLowerCase();
+  const followUp = /^(?:can you (?:help|tell) me (?:with )?)?(?:which|what) (?:bus|metrobus|metro bus|route) (?:should|can|do) i take(?:[?.!]|\s)*$/i.test(question);
+  const mentionsTravel = /\b(?:bus|metrobus|metro bus|transit|route|transfer|board|go|get|travel|commute|reach)\b/i.test(question);
+  const explicitTrip = /\bfrom\s+.+\s+to\s+|\b(?:go|get|travel|commute)\s+to\s+.+\s+from\s+| → /i.test(question);
+  const bareTrip = !/[?]/.test(question) && !/^(?:i|please|tell|show|explain|what|how|which|does|can|is)\b/i.test(question);
+  const trip = followUp
+    ? [...previousQuestions].reverse().map(matchTrip).find(Boolean)
+    : explicitTrip || bareTrip ? matchTrip(question) : null;
+  if (trip) {
+    const starts = matchingPlaces(transit, trip.origin);
+    const ends = matchingPlaces(transit, trip.destination);
+    if (starts.length !== 1 || ends.length !== 1) {
+      const unresolved = [starts.length !== 1 && trip.origin, ends.length !== 1 && trip.destination].filter(Boolean).join(' and ');
+      return `I couldn’t identify a unique transit stop for ${unresolved}. What nearby stop should I use? You can also pick the exact locations on the Journey map.`;
+    }
+    const [origin] = starts;
+    const [destination] = ends;
+    const [journey] = planJourneys(transit, origin, destination);
+    if (!journey) return `I couldn’t confirm a bus itinerary from ${origin.display_name} to ${destination.display_name} using the listed stops and interchanges. Journey can check additional mapped walking connections.`;
+    const instructions = journey.legs.map((leg, index) => {
+      const start = leg.pattern.stops[leg.from].name;
+      const end = leg.pattern.stops[leg.to].name;
+      return `${index + 1}. Take ${leg.route.code} from ${start} to ${end}.`;
+    });
+    return [`${origin.display_name} → ${destination.display_name}`, ...instructions, 'Check the Journey tab for maps and available service times.'].join('\n');
+  }
+  const serviceQuery = question.match(/\b(?:serves?|stops? at)\s+(.+?)[?.!]*$/i);
+  if (serviceQuery && mentionsTravel) {
+    const [place, ...otherMatches] = matchingPlaces(transit, serviceQuery[1].replace(/\s+in (?:islamabad|rawalpindi)$/i, ''));
+    if (!place || otherMatches.length) return 'Which exact stop do you mean? Give me the stop name as it appears in Journey.';
+    const codes = transit.routes.filter(route => isPublicRoute(route) && place.route_ids.includes(route.id)).map(route => route.code);
+    return codes.length ? `${place.display_name} is served by ${codes.join(', ')} in the Rahnuma dataset.` : `I don’t have a public route listed for ${place.display_name}.`;
+  }
+  if (followUp || /\b(?:which|what)\b.*\b(?:bus|metrobus|metro bus|route)\b.*\b(?:take|use|reach)\b|\b(?:how (?:do|can) i (?:get|go|travel)|i want to (?:go|get)|directions to)\b/i.test(lower)) {
+    return 'What are your starting stop and destination stop? If you only know a landmark, tell me the nearby stop or pick its location on the Journey map.';
+  }
+  return null;
+}
 
 function buildTransitContext(transit, question) {
   const normalize = (text) => String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -81,21 +146,33 @@ export async function handleAssistant(req, res, config = {}) {
   }
 
   const question = typeof body?.message === 'string' ? body.message.trim().slice(0, MAX_MESSAGE_LENGTH) : '';
+  const previousQuestions = Array.isArray(body?.previousQuestions)
+    ? body.previousQuestions.slice(-2).filter(item => typeof item === 'string').map(item => item.trim().slice(0, 400)).filter(Boolean)
+    : [];
   if (!question) {
     res.statusCode = 400;
     res.end(JSON.stringify({ error: 'Write a question first.' }));
     return;
   }
 
-  if (!apiKey) {
-    res.statusCode = 503;
-    res.end(JSON.stringify({ error: 'The Assistant is currently unavailable.' }));
-    return;
-  }
-
   try {
     const transit = JSON.parse(await readFile(DATA_URL, 'utf8'));
-    const networkContext = buildTransitContext(transit, question);
+    const transitAnswer = verifiedTransitAnswer(transit, question, previousQuestions);
+    if (transitAnswer) {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ text: transitAnswer, sources: [] }));
+      return;
+    }
+    if (!apiKey) {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ error: 'Live web answers are currently unavailable.' }));
+      return;
+    }
+    const conversation = [...previousQuestions, question].join('\n');
+    const networkContext = buildTransitContext(transit, conversation);
+    const campusContext = /\bair\s+(?:university|uni)\b/i.test(conversation)
+      ? '\nAir University has distinct Islamabad campuses in E-9 (main campus) and H-11. Use the sector the rider specified. If they have not identified the campus and the route depends on it, ask which one. Official campus listing: https://www.au.edu.pk/\n'
+      : '';
 
     const response = await fetch('https://api.groq.com/openai/v1/responses', {
       method: 'POST',
@@ -107,7 +184,9 @@ export async function handleAssistant(req, res, config = {}) {
         tools: [{ type: 'browser_search' }],
         tool_choice: 'auto',
         input: [
-          { role: 'developer', content: `You are Rahnuma, a practical local travel guide for Islamabad and Rawalpindi. Use web search for changing facts such as opening hours and events. For transit, use the relevant Rahnuma route details below. A catalogue entry alone does not verify that a route serves a stop. If the available details cannot support an itinerary, say so and direct the rider to the Journey planner. Never invent transfers, travel times, fares, stops, or service status. Keep answers concise and cite web-sourced claims.\n\n${networkContext}` },
+          { role: 'developer', content: `You are Rahnuma, a practical local travel guide for Islamabad and Rawalpindi. Preserve the rider's stated campus, sector, and destination in follow-up questions unless they change it. Use web search for place addresses and changing facts, and cite web-sourced claims. For questions about an individual bus line, use the Rahnuma details below. A catalogue entry alone does not verify that a route serves a stop. Journey planning is performed by Rahnuma's planner. Do not propose a bus itinerary in this response. If the rider asks for a trip, ask for the start and destination stops.\n\n${networkContext}` },
+          ...(campusContext ? [{ role: 'developer', content: campusContext }] : []),
+          ...previousQuestions.map(content => ({ role: 'user', content })),
           { role: 'user', content: question },
         ],
         max_output_tokens: 900,

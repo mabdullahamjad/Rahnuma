@@ -6,9 +6,15 @@ const ROUTING_ENDPOINT = 'https://valhalla1.openstreetmap.de/route';
 const FOOT_FALLBACK_ENDPOINT = 'https://routing.openstreetmap.de/routed-foot/route/v1/driving';
 let lastFallbackRequest = -Infinity;
 
-/** Limit the public fallback to a single transfer check per search. */
+/** Space requests to the public fallback at least one second apart. */
 export async function fetchFallbackWalkingRoute(from: WalkPoint, to: WalkPoint, signal: AbortSignal): Promise<WalkingRoute> {
-  if (Date.now() - lastFallbackRequest < 1100) throw new Error('Walking fallback is busy');
+  let wait = 1100 - (Date.now() - lastFallbackRequest);
+  while (wait > 0) {
+    signal.throwIfAborted();
+    await new Promise(resolve => setTimeout(resolve, wait));
+    wait = 1100 - (Date.now() - lastFallbackRequest);
+  }
+  signal.throwIfAborted();
   lastFallbackRequest = Date.now();
   // This service chooses the pedestrian profile through the routed-foot URL prefix.
   const coordinates = [from, to].map(([lat, lon]) => `${lon},${lat}`).join(';');

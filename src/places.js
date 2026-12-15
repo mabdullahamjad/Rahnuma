@@ -104,11 +104,30 @@ export function planJourneys(data, origin, destination, walkingTransferCandidate
   }
   const journeys = [];
   const maxLegs = Math.min(activeRoutes.length, 4);
+  const destinationPlaces = new Set([...destinationIds].map(id => placeByStop.get(id) ?? id));
+  const canBoardWithin = [new Set()];
+  // Work backward to identify which boarding points can still reach the destination.
+  for (let legs = 1; legs <= maxLegs; legs++) {
+    const previousBoardings = canBoardWithin[legs - 1];
+    const transferPlaces = new Set([...previousBoardings].map(id => placeByStop.get(id) ?? id));
+    const boardings = new Set(previousBoardings);
+    for (const pattern of patterns) {
+      let canAlight = false;
+      for (let index = pattern.stop_ids.length - 1; index >= 0; index--) {
+        const stopId = pattern.stop_ids[index];
+        if (canAlight) boardings.add(stopId);
+        const placeId = placeByStop.get(stopId) ?? stopId;
+        if (destinationPlaces.has(placeId) || transferPlaces.has(placeId) ||
+            walkingTransfersByStop.get(stopId)?.some(transfer => previousBoardings.has(transfer.toStopId))) canAlight = true;
+      }
+    }
+    canBoardWithin.push(boardings);
+  }
   const searchBudget=50000;
   const queue=[];
   const queued=new Set();
   for (const pattern of patterns) for (let from=0;from<pattern.stops.length-1;from+=1) {
-    if (!originIds.has(pattern.stops[from].id)) continue;
+    if (!originIds.has(pattern.stops[from].id) || !canBoardWithin[maxLegs].has(pattern.stops[from].id)) continue;
     const key=`${pattern.id}:${from}`;
     if (!queued.has(key)) { queued.add(key); queue.push({pattern,from,legs:[],usedRoutes:new Set(),visitedPlaces:new Set(),walkingTransfers:[]}); }
   }
@@ -142,7 +161,7 @@ export function planJourneys(data, origin, destination, walkingTransferCandidate
         if (!boardingOptions.has(key)) boardingOptions.set(key,{...option,transfer});
       }
       for (const {pattern,index,transfer} of boardingOptions.values()) {
-        if (usedRoutes.has(pattern.route_id)) continue;
+        if (usedRoutes.has(pattern.route_id) || !canBoardWithin[maxLegs - legs.length].has(pattern.stop_ids[index])) continue;
         const key=`${pattern.id}:${index}:${[...usedRoutes].sort().join(',')}:${[...visitedPlaces].sort().join(',')}`;
         if (queued.has(key)) continue;
         queued.add(key);

@@ -138,6 +138,16 @@ test('service eligibility is independent of data confidence', () => {
   }
 });
 
+test('the planner reaches Hoon Dhamial from Rawal Dam Colony within four bus legs', async () => {
+  const data = JSON.parse(await readFile(new URL('../public/data/transit.json', import.meta.url), 'utf8'));
+  const origin = data.places.find(place => place.display_name === 'Rawal Dam Colony');
+  const destination = data.places.find(place => place.display_name === 'Hoon Dhamial');
+  assert.ok(origin && destination);
+  const candidates = buildWalkingTransferCandidates(data);
+  const results = planJourneys(data, origin, destination, candidates);
+  assert.ok(results.some(journey => journey.legs.length <= 4 && journey.legs.every(leg => isPlannable(leg.route))));
+});
+
 test('optional fare, schedule and shape data may be missing without blocking routing', () => {
   const data = buildTransitDataset(sourceFixture([stop('a', 'A', 33, 73), stop('b', 'B', 33.1, 73.1)], [{ key: 'r', id: 'FR-01', name: 'R', stops: ['a', 'b'] }]));
   assert.equal('fare' in data.routes[0], false);

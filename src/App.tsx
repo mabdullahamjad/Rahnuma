@@ -92,15 +92,13 @@ export default function App() {
     setMapPickMode(null); setJourneys([]); setActiveJourney(null); setWalkOnlyRoute(null); setWalkingError(''); setWalkingLoading(false); setShowWalkOnly(false); setHasPlanned(false);
   };
   const plan = async () => {
-    if (!origin || !destination) { setJourneys([]); setHasPlanned(false); return; }
+    if (dataState !== 'ready' || !origin || !destination || planningRequest.current) return;
     setHasPlanned(true);
     setWalkingLoading(true); setWalkingError(''); setWalkOnlyRoute(null);
     setShowWalkOnly(false);
     setActiveJourney(null);
-    planningRequest.current?.abort();
     const request = new AbortController();
     planningRequest.current = request;
-    const walkingDeadline = AbortSignal.any([request.signal, AbortSignal.timeout(12_000)]);
     try {
       const busOnlyJourneys = planJourneys(data, origin, destination);
       setJourneys(busOnlyJourneys);
@@ -108,11 +106,16 @@ export default function App() {
       const start = originPoint || placePoint(origin);
       const end = destinationPoint || placePoint(destination);
       const stopsById = new Map(data.stops.map(stop => [stop.id, stop]));
-      const exactJourneys = !busOnlyJourneys.length && origin.underlying_stop_ids.length && destination.underlying_stop_ids.length
-        ? planJourneys(data, origin, destination, walkingTransferCandidates) : [];
+      const nearbyPlace = (place: SearchPlace) => place.underlying_stop_ids.length ? place
+        : data.places.find(candidate => `Near ${candidate.display_name}` === place.display_name) ?? place;
+      const exactJourneys = !busOnlyJourneys.length
+        ? planJourneys(data, nearbyPlace(origin), nearbyPlace(destination), walkingTransferCandidates) : [];
+      const walkingDeadline = AbortSignal.any([request.signal, AbortSignal.timeout(16_000)]);
       const transferKey = (transfer: {fromStopId:string;toStopId:string}) => `${transfer.fromStopId}>${transfer.toStopId}`;
-      const exactTransfers = exactJourneys.flatMap(journey => journey.walkingTransfers?.length === 1 ? journey.walkingTransfers : []);
-      const firstTransfer = exactTransfers.sort((a, b) => a.distanceMeters - b.distanceMeters)[0];
+      const walkDistance = (journey: Journey) => (journey.walkingTransfers ?? []).reduce((sum, transfer) => sum + transfer.distanceMeters, 0);
+      const priorityJourney = exactJourneys.filter(journey => (journey.walkingTransfers?.length ?? 0) <= 2)
+        .sort((a, b) => a.legs.length - b.legs.length || walkDistance(a) - walkDistance(b))[0];
+      const firstTransfers = priorityJourney?.walkingTransfers ?? [];
       const walkBetweenStops = async (
         transfer: {fromStopId:string;toStopId:string;distanceMeters:number},
         signal = walkingDeadline,
@@ -126,17 +129,41 @@ export default function App() {
           return route.distanceMeters <= 1000 ? { ...transfer, route } : null;
         } catch { return null; }
       };
-      // Check the transfer between the selected stations before exploring alternate stops.
-      const firstVerified = firstTransfer
-        ? await walkBetweenStops(firstTransfer, AbortSignal.any([walkingDeadline, AbortSignal.timeout(3500)]))
-          ?? await walkBetweenStops(firstTransfer, AbortSignal.any([walkingDeadline, AbortSignal.timeout(5000)]), fetchFallbackWalkingRoute)
-        : null;
+      const priorityWalk = async (from: MapPoint, to: MapPoint, maxMeters: number) => {
+        for (const [router, timeout] of [[fetchWalkingRoute, 1500], [fetchFallbackWalkingRoute, 5000]] as const) {
+          if (walkingDeadline.aborted) return null;
+          try {
+            const result = await router(from, to, AbortSignal.any([walkingDeadline, AbortSignal.timeout(timeout)]));
+            if (result.distanceMeters <= maxMeters) return result;
+          } catch { /* Try the other pedestrian router. */ }
+        }
+        return null;
+      };
+      const verifiedFirstTransfers: (typeof firstTransfers[number] & {route: WalkingRoute})[] = [];
+      let earlyJourneys: Journey[] = [];
+      if (priorityJourney) {
+        for (const transfer of firstTransfers) {
+          const from = placePoint(stopsById.get(transfer.fromStopId));
+          const to = placePoint(stopsById.get(transfer.toStopId));
+          if (!from || !to) break;
+          const route = await priorityWalk(from, to, 1000);
+          if (!route) break;
+          verifiedFirstTransfers.push({ ...transfer, route });
+        }
+        if (verifiedFirstTransfers.length === firstTransfers.length) {
+          const first = priorityJourney.legs[0];
+          const last = priorityJourney.legs[priorityJourney.legs.length - 1];
+          const boarding = placePoint(first.pattern.stops[first.from]);
+          const exit = placePoint(last.pattern.stops[last.to]);
+          const walkingStart = originPoint && boarding ? await priorityWalk(originPoint, boarding, 6000) : undefined;
+          const walkingEnd = destinationPoint && exit ? await priorityWalk(exit, destinationPoint, 6000) : undefined;
+          if ((!originPoint || walkingStart) && (!destinationPoint || walkingEnd)) {
+            earlyJourneys = [{ ...priorityJourney, originName:origin.display_name, destinationName:destination.display_name,
+              walkingTransfers:verifiedFirstTransfers, walkingStart:walkingStart ?? undefined, walkingEnd:walkingEnd ?? undefined }];
+          }
+        }
+      }
       if (planningRequest.current !== request) return;
-      const earlyJourneys = firstVerified ? exactJourneys.flatMap(journey => {
-        const transfers = journey.walkingTransfers ?? [];
-        if (transfers.length !== 1 || transferKey(transfers[0]) !== transferKey(firstVerified)) return [];
-        return [{ ...journey, walkingTransfers: [{ ...transfers[0], route: firstVerified.route }] }];
-      }) : [];
       if (earlyJourneys.length) setJourneys(earlyJourneys);
       const routableStopIds = new Set(data.patterns.filter(pattern => data.routes.some(route => route.id === pattern.route_id && isPublicRoute(route))).flatMap(pattern => pattern.stop_ids));
       const accessCandidates = async (place:SearchPlace, point:MapPoint|null, isDestination = false) => {
@@ -177,12 +204,13 @@ export default function App() {
         const key=`${transfer.fromStopId}>${transfer.toStopId}`;
         if(!transferPairs.has(key))transferPairs.set(key,transfer);
       }
+      const verifiedFirstKeys = new Set(verifiedFirstTransfers.map(transferKey));
       const transferResults = walkingUnavailable ? [] : await Promise.all([...transferPairs.values()]
-        .filter(transfer => !firstVerified || transferKey(transfer) !== transferKey(firstVerified))
+        .filter(transfer => !verifiedFirstKeys.has(transferKey(transfer)))
         .sort((a, b) => a.distanceMeters - b.distanceMeters).slice(0, 16).map(transfer => walkBetweenStops(transfer)));
-      if (firstVerified) transferResults.push(firstVerified);
+      transferResults.push(...verifiedFirstTransfers);
       if (planningRequest.current !== request) return;
-      if (!firstTransfer && !busOnlyJourneys.length && !transferResults.some(Boolean)) {
+      if (!firstTransfers.length && !busOnlyJourneys.length && !transferResults.some(Boolean)) {
         const singleTransferOptions = candidateJourneys.filter(journey => journey.walkingTransfers?.length === 1);
         const transfer = pickJourneyOptions(singleTransferOptions)[0]?.journey.walkingTransfers?.[0];
         if (transfer) {
@@ -203,7 +231,7 @@ export default function App() {
         return {...journey,originName:origin.display_name,destinationName:destination.display_name,walkingStart:startByStop.get(fromId)?.walk,walkingEnd:endByStop.get(toId)?.walk};
       });
       if (walkResult.status === 'rejected' || walkingDeadline.aborted) setWalkingError('Some walking directions were unavailable.');
-      const results = found.length ? found : earlyJourneys.length ? earlyJourneys : busOnlyJourneys;
+      const results = [...new Map([...busOnlyJourneys, ...found, ...earlyJourneys].map(journey => [journey.signature, journey])).values()];
       if (!results.length && (walkingUnavailable || transferPairs.size > 0 && !verifiedTransfers.length)) {
         setWalkingError('Walking transfers could not be verified. Check this trip in your maps app.');
       }
@@ -237,7 +265,8 @@ export default function App() {
     const prompt = raw.trim(); if (!prompt || asking) return;
     setQuestion(''); setAiError(''); setMessages(old => [...old, { id: crypto.randomUUID(), role: 'user', text: prompt }]); setAsking(true);
     try {
-      const response = await fetch('/api/assistant', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: prompt }) });
+      const previousQuestions = messages.filter(message => message.role === 'user').slice(-2).map(message => message.text.slice(0, 400));
+      const response = await fetch('/api/assistant', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: prompt, previousQuestions }) });
       const value = await response.json(); if (!response.ok) throw new Error(value.error || 'The assistant could not answer.');
       setMessages(old => [...old, { id: crypto.randomUUID(), role: 'assistant', text: value.text, sources: value.sources || [] }]);
     } catch (error) { setAiError(error instanceof Error ? error.message : 'The assistant could not answer.'); }
@@ -265,7 +294,6 @@ function AppHeader({ page, onNavigate, theme, onTheme }: { page: Page; onNavigat
   return <header className="portal-header">
     <div className="portal-masthead">
       <button className="brand" onClick={() => onNavigate('Journey')} aria-label="Rahnuma home"><span className="brand-crop"><img src="/brand/rahnuma-logo.png" alt="Rahnuma"/></span></button>
-      <button className="content-search-trigger" onClick={() => onNavigate('Routes')}><Search size={18}/><span>Search Rahnuma</span></button>
       <nav className="utility-nav" aria-label="Site tools"><button className="theme-button" onClick={onTheme} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`} title={`${theme === 'light' ? 'Dark' : 'Light'} theme`}>{theme === 'light' ? <Moon size={18}/> : <Sun size={18}/>}</button></nav>
     </div>
     <nav className="primary-nav" aria-label="Main navigation">{primaryPages.map(item => { const Icon = icons[item]; return <button key={item} className={page === item ? 'nav-active' : ''} onClick={() => onNavigate(item)}><Icon size={16}/><span>{item}</span></button>; })}</nav>
@@ -282,14 +310,15 @@ function JourneyPage({ data, dataState, origin, destination, selectedJourney, or
 }) {
   const journeyOptions = pickJourneyOptions(journeys);
   const walkFallback = hasPlanned && journeyOptions.length === 0 ? walkOnlyRoute : null;
-  return <main className="passenger-main journey-page"><header className="journey-heading"><div><p className="eyebrow">ISLAMABAD · RAWALPINDI</p><h1>Plan a journey</h1></div><button className="city-select">Islamabad &amp; Rawalpindi</button></header>
-    <div className="journey-layout"><section className="side-panel"><div className="panel-scroll"><h2 className="page-title">Where would you like to go?</h2><div className="journey-inputs"><PlaceField label="FROM" value={originText} places={data.places} onChange={originTextEdit} onSelect={onOrigin} onSavePlace={onSavePlace} placeholder="Choose starting point"/><button className="swap-button" aria-label="Swap origin and destination" onClick={onSwap}><ArrowDownUp size={17}/></button><PlaceField label="TO" value={destinationText} places={data.places} onChange={destinationTextEdit} onSelect={onDestination} onSavePlace={onSavePlace} placeholder="Choose destination"/></div><button className="primary-action" disabled={dataState !== 'ready' || !origin || !destination} onClick={onPlan}>Find a route <ArrowRight size={17}/></button>
-      {walkingLoading && <p className="journey-note" role="status">Finding walkable paths and bus options…</p>}
+  return <main className="passenger-main journey-page"><header className="journey-heading"><div><p className="eyebrow">ISLAMABAD · RAWALPINDI</p><h1>Plan a journey</h1><p className="journey-intro">Rahnuma helps you find local buses and Metrobus routes, with stops, transfers and walking directions where available.</p></div></header>
+    <div className="journey-layout"><section className="side-panel"><div className="panel-scroll"><h2 className="page-title">Where would you like to go?</h2><div className="journey-inputs"><PlaceField label="FROM" value={originText} places={data.places} onChange={originTextEdit} onSelect={onOrigin} onSavePlace={onSavePlace} placeholder="Choose starting point"/><button className="swap-button" aria-label="Swap origin and destination" onClick={onSwap}><ArrowDownUp size={17}/></button><PlaceField label="TO" value={destinationText} places={data.places} onChange={destinationTextEdit} onSelect={onDestination} onSavePlace={onSavePlace} placeholder="Choose destination"/></div><button className="primary-action" disabled={dataState !== 'ready' || !origin || !destination || walkingLoading} aria-busy={walkingLoading} onClick={onPlan}>{walkingLoading ? 'Finding routes…' : 'Find a route'} <ArrowRight size={17}/></button>
+      {!hasPlanned && <details className="journey-guide"><summary>How to plan a trip</summary><ol><li>Type a stop name and choose a suggestion, or pick a point on the map.</li><li>Set both your start and destination, then select Find a route.</li><li>Choose a result to see boarding stops, transfers and walking directions.</li></ol></details>}
+      {walkingLoading && <p className="journey-note" role="status">Checking buses and walking connections…</p>}
       {walkingError && hasPlanned && <p className="journey-note" role="status">{walkingError}</p>}
       {walkingError && hasPlanned && !walkingLoading && !journeyOptions.length && origin && destination &&
         <p className="journey-note"><a href={externalTransitDirections(origin, destination)} target="_blank" rel="noreferrer">Check transit in Google Maps <ExternalLink size={13}/></a></p>}
       {(journeyOptions.length > 0 || walkFallback !== null) && <section className="journey-results"><SectionHeading title={`${journeyOptions.length ? `${journeyOptions.length} recommended route${journeyOptions.length === 1 ? '' : 's'}` : 'Travel options'}`}/>{walkFallback && <div className={`journey-option walk-only-option${showWalkOnly?' selected':''}`}><button className="walk-only-select" onClick={()=>onShowWalkOnly(true)}><span className="journey-card-top"><strong>Walk only</strong><small>{formatDuration(walkFallback.durationSeconds)}</small></span><span className="journey-range">{origin?.display_name} <ArrowRight size={14}/> {destination?.display_name}</span><span className="journey-facts"><span>{formatMeters(walkFallback.distanceMeters)} · walking route</span></span></button><WalkingSteps route={walkFallback}/></div>}{journeyOptions.length > 0 && <div className="journey-options-list">{journeyOptions.map(({journey, label}) => <JourneyCard key={journey.signature} journey={journey} label={label} onClick={() => { onShowWalkOnly(false); onOpenJourney(journey); }}/>)}</div>}{walkFallback && <p className="journey-note walk-estimate-note">Walking routes use OpenStreetMap paths and streets; coverage and access details depend on mapped data.</p>}{origin&&destination&&journeyOptions.length>0&&<button className="quiet-action" onClick={()=>onSaveTrip({fromId:origin.id,toId:destination.id,from:origin.display_name,to:destination.display_name})}><Bookmark size={15}/> Save journey</button>}</section>}
-      {hasPlanned && origin && destination && !journeys.length && !walkOnlyRoute && !walkingLoading && !walkingError && <p className="journey-note">No bus route or pedestrian path was found for these places. Try one connection or choose a nearby point.</p>}
+      {hasPlanned && origin && destination && !journeys.length && !walkOnlyRoute && !walkingLoading && !walkingError && <p className="journey-note">No bus route or pedestrian path was found for these places. Try choosing a nearby stop or map point.</p>}
       {recent.length > 0 && <section className="quick-list recent-journeys"><h3 className="recent-journeys-title">Recent Journeys</h3>{recent.slice(0, 1).map((trip, index) => <button className="recent-journey-row" key={`${trip.fromId}-${trip.toId}-${index}`} onClick={() => onRestore(trip)}><BusFront className="recent-journey-bus" size={20}/><span className="recent-journey-copy"><strong>{trip.from} to {trip.to}</strong>{trip.createdAt && <small>{new Date(trip.createdAt).toLocaleString('en-PK', { dateStyle: 'short', timeStyle: 'short' })}</small>}</span>{trip.fare != null && <strong className="recent-journey-fare">Rs. {trip.fare}</strong>}</button>)}</section>}
       {savedTrips.length > 0 && <section className="quick-list"><SectionHeading title="Saved journeys"/>{savedTrips.map((trip,index)=><button key={`${trip.fromId}-${trip.toId}-${index}`} onClick={()=>onRestore(trip)}><BookmarkCheck size={16}/><span>{trip.from} <ArrowRight size={14}/> {trip.to}</span><ArrowRight size={16}/></button>)}</section>}
       {savedPlaces.length > 0 && <section className="quick-list"><SectionHeading title="Saved places"/>{savedPlaces.map(place=><button key={place.id} onClick={()=>onUsePlace(place)}><MapPin size={16}/><span>{place.display_name}{place.category&&<small>{place.category}</small>}</span><ArrowRight size={16}/></button>)}</section>}
@@ -402,7 +431,7 @@ function externalTransitDirections(origin: SearchPlace, destination: SearchPlace
   return `https://www.google.com/maps/dir/?${params}`;
 }
 function formatDuration(seconds:number){const minutes=Math.max(1,Math.round(seconds/60));return minutes<60?`${minutes} min`:`${Math.floor(minutes/60)} hr ${minutes%60} min`;}
-function placePoint(place?:SearchPlace|null):MapPoint|null{return place?.latitude!==null&&place?.latitude!==undefined&&place.longitude!==null&&place.longitude!==undefined?[place.latitude,place.longitude]:null;}
+function placePoint(place?:Pick<SearchPlace, 'latitude' | 'longitude'>|null):MapPoint|null{return place?.latitude!==null&&place?.latitude!==undefined&&place.longitude!==null&&place.longitude!==undefined?[place.latitude,place.longitude]:null;}
 function labelStatus(status:string){return status==='operational'?'In service':status==='unverified'?'Needs confirmation':status==='planned'?'Planned':status==='suspended'?'Suspended':'Historical';}
 function readLocal<T>(key:string):T[]{try{const value=JSON.parse(localStorage.getItem(key)||'[]');return Array.isArray(value)?value:[];}catch{return[];}}
 function writeLocal(key:string,value:unknown){try{localStorage.setItem(key,JSON.stringify(value));}catch{/* private mode can disable persistence */}}
